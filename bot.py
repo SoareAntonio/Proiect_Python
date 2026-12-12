@@ -1,9 +1,12 @@
 import os
+from typing import Optional
+
 import discord
 from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
 
+from database import Database
 from weather_api import WeatherClient, CityNotFoundError, WeatherAPIError
 
 load_dotenv()
@@ -17,6 +20,7 @@ class WeatherBot(commands.Bot):
         intents = discord.Intents.default()
         super().__init__(command_prefix="!", intents=intents)
         self.weather_client = WeatherClient(WEATHER_API_KEY)
+        self.db = Database("weather_bot.db")
 
     async def setup_hook(self):
         """Rulează o singură dată la pornirea botului, înainte de conectare."""
@@ -40,23 +44,84 @@ class WeatherBot(commands.Bot):
 
 bot = WeatherBot()
 
+def resolve_city_and_units(user_id: int, city: Optional[str]) -> tuple[Optional[str], str]:
+    """Determină orașul țintă cel dat sau cel implicit și unitățile utilizatorului."""
+    settings = bot.db.get_user_settings(user_id)
+    target_city = city.strip() if city and city.strip() else settings["default_city"]
+    units = settings["units"] or "metric"
+    return target_city, units
 
 @bot.event
 async def on_ready():
     print(f"Bot conectat cu succes ca: {bot.user} (ID: {bot.user.id})")
 
+# comanda: /setcity 
+@bot.tree.command(name="setcity", description="Setează orașul tău implicit pentru comenzile meteo.")
+@app_commands.describe(city="Numele orașului implicit (ex: Iasi, Bucuresti, Londra)")
+async def setcity(interaction: discord.Interaction, city: str):
+    await interaction.response.defer(ephemeral=True)
 
-# comanda1: /weather 
-@bot.tree.command(name="weather", description="Afișează vremea curentă pentru un oraș.")
-@app_commands.describe(city="Numele orașului (ex: London, Bucharest, Iasi)")
-async def weather(interaction: discord.Interaction, city: str):
-    await interaction.response.defer()
-
+    # validăm orașul prin API înainte să îl salvăm în baza de date
     try:
         data = await bot.weather_client.get_current_weather(city)
     except CityNotFoundError:
         await interaction.followup.send(
             f"Nu am găsit orașul **`{city}`**. Verifică ortografia și încearcă din nou.",
+            ephemeral=True,
+        )
+        return
+    except WeatherAPIError as e:
+        await interaction.followup.send(f"A apărut o problemă la validarea orașului: {e}", ephemeral=True)
+        return
+
+    location = data["location"]
+    canonical_city = f"{location['name']}, {location['country']}"
+    bot.db.set_default_city(interaction.user.id, canonical_city)
+
+    await interaction.followup.send(
+        f"Orașul tău implicit a fost setat la **`{canonical_city}`**. "
+        f"Acum poți folosi `/weather` și `/forecast` fără să mai scrii orașul.",
+        ephemeral=True,
+    )
+
+
+# comanda: /setunits 
+@bot.tree.command(name="setunits", description="Setează unitățile de măsură preferate.")
+@app_commands.describe(unit="Alege sistemul de unități (metric sau imperial)")
+@app_commands.choices(
+    unit=[
+        app_commands.Choice(name="Metric (°C, km/h, km)", value="metric"),
+        app_commands.Choice(name="Imperial (°F, mph, mi)", value="imperial"),
+    ]
+)
+async def setunits(interaction: discord.Interaction, unit: app_commands.Choice[str]):
+    bot.db.set_units(interaction.user.id, unit.value)
+    await interaction.response.send_message(
+        f"Unitățile tale preferate au fost setate la **{unit.name}**.",
+        ephemeral=True,
+    )
+
+# comanda1: /weather 
+@bot.tree.command(name="weather", description="Afișează vremea curentă pentru un oraș.")
+@app_commands.describe(city="Numele orașului (opțional dacă ai setat un oraș cu /setcity)")
+async def weather(interaction: discord.Interaction, city: Optional[str] = None):
+    target_city, units = resolve_city_and_units(interaction.user.id, city)
+
+    if not target_city:
+        await interaction.response.send_message(
+            "Nu ai specificat niciun oraș și nu ai un oraș implicit setat. "
+            "Folosește `/weather city:<oraș>` sau setează unul cu `/setcity`.",
+            ephemeral=True,
+        )
+        return
+    
+    await interaction.response.defer()
+
+    try:
+        data = await bot.weather_client.get_current_weather(target_city)
+    except CityNotFoundError:
+        await interaction.followup.send(
+            f"Nu am găsit orașul **`{target_city}`**. Verifică ortografia și încearcă din nou.",
             ephemeral=True,
         )
         return
@@ -68,44 +133,63 @@ async def weather(interaction: discord.Interaction, city: str):
     current = data["current"]
     condition = current["condition"]
 
+    if units == "imperial":
+        temp_str = f"{current['temp_f']} °F"
+        feels_str = f"{current['feelslike_f']} °F"
+        wind_str = f"{current['wind_mph']} mph"
+        pressure_str = f"{current['pressure_in']} inHg"
+        vis_str = f"{current['vis_miles']} mi"
+    else:
+        temp_str = f"{current['temp_c']} °C"
+        feels_str = f"{current['feelslike_c']} °C"
+        wind_str = f"{current['wind_kph']} km/h"
+        pressure_str = f"{current['pressure_mb']} mb"
+        vis_str = f"{current['vis_km']} km"
+    
     embed = discord.Embed(
         title=f"Vremea curentă în {location['name']}, {location['country']}",
         description=f"**{condition['text']}**",
         color=discord.Color.blue(),
     )
 
-    # pentru iconița "
+    # pentru iconița
     icon_url = condition.get("icon", "")
     if icon_url:
         embed.set_thumbnail(url=f"https:{icon_url}")
 
-    embed.add_field(name="Temperatură", value=f"{current['temp_c']} °C", inline=True)
-    embed.add_field(name="Resimțită", value=f"{current['feelslike_c']} °C", inline=True)
+    embed.add_field(name="Temperatură", value=temp_str, inline=True)
+    embed.add_field(name="Resimțită", value=feels_str, inline=True)
     embed.add_field(name="Umiditate", value=f"{current['humidity']}%", inline=True)
-    embed.add_field(
-        name="Vânt",
-        value=f"{current['wind_kph']} km/h",
-        inline=True,
-    )
-    embed.add_field(name="Presiune", value=f"{current['pressure_mb']} mb", inline=True)
-    embed.add_field(name="Vizibilitate", value=f"{current['vis_km']} km", inline=True)
+    embed.add_field(name="Vânt", value=wind_str, inline=True)
+    embed.add_field(name="Presiune", value=pressure_str, inline=True)
+    embed.add_field(name="Vizibilitate", value=vis_str, inline=True)
 
-    embed.set_footer(text=f"Ora locală: {location['localtime']} - Sursa: WeatherAPI")
+    embed.set_footer(text=f"Ora locală: {location['localtime']} - Unități: {units} - Sursa: WeatherAPI")
 
     await interaction.followup.send(embed=embed)
 
 
 # comanda 2: /forecast 
-@bot.tree.command(name="forecast", description="Afișează prognoza meteo pe următoarele 3 zile.")
-@app_commands.describe(city="Numele orașului (ex: Londra, Bucuresti, Iasi)")
-async def forecast(interaction: discord.Interaction, city: str):
+@bot.tree.command(name="forecast", description="Afișează prognoza meteo pe următoarele 3 zile pentru un oraș sau cel implicit.")
+@app_commands.describe(city="Numele orașului (opțional dacă ai setat un oraș cu /setcity)")
+async def forecast(interaction: discord.Interaction, city: Optional[str] = None):
+    target_city, units = resolve_city_and_units(interaction.user.id, city)
+
+    if not target_city:
+        await interaction.response.send_message(
+            "Nu ai specificat niciun oraș și nu ai un oraș implicit setat. "
+            "Folosește `/forecast city:<oraș>` sau setează unul cu `/setcity`.",
+            ephemeral=True,
+        )
+        return
+    
     await interaction.response.defer()
 
     try:
-        data = await bot.weather_client.get_forecast(city, days=3)
+        data = await bot.weather_client.get_forecast(target_city, days=3)
     except CityNotFoundError:
         await interaction.followup.send(
-            f"Nu am găsit orașul **`{city}`**. Verifică ortografia și încearcă din nou.",
+            f"Nu am găsit orașul **`{target_city}`**. Verifică ortografia și încearcă din nou.",
             ephemeral=True,
         )
         return
@@ -126,15 +210,22 @@ async def forecast(interaction: discord.Interaction, city: str):
         day = day_entry["day"]
         condition_text = day["condition"]["text"]
 
+        if units == "imperial":
+            min_max_str = f"{day['mintemp_f']} °F / {day['maxtemp_f']} °F"
+            wind_str = f"{day['maxwind_mph']} mph"
+        else:
+            min_max_str = f"{day['mintemp_c']} °C / {day['maxtemp_c']} °C"
+            wind_str = f"{day['maxwind_kph']} km/h"
+
         field_value = (
             f"**Condiții:** {condition_text}\n"
-            f"**Min / Max:** {day['mintemp_c']} °C / {day['maxtemp_c']} °C\n"
-            f"**Șanse ploaie:** {day['daily_chance_of_rain']}% | "
-            f"**Vânt max:** {day['maxwind_kph']} km/h"
+            f"**Min / Max:** {min_max_str}\n"
+            f"**Șanse ploaie:** {day['daily_chance_of_rain']}%  "
+            f"**Vânt max:** {wind_str}"
         )
-        embed.add_field(name=f"📅 {date_str}", value=field_value, inline=False)
+        embed.add_field(name=f"{date_str}", value=field_value, inline=False)
 
-    embed.set_footer(text="Sursa: WeatherAPI")
+    embed.set_footer(text="Unități: {units} - Sursa: WeatherAPI")
 
     await interaction.followup.send(embed=embed)
 
