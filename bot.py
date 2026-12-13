@@ -225,10 +225,145 @@ async def forecast(interaction: discord.Interaction, city: Optional[str] = None)
         )
         embed.add_field(name=f"{date_str}", value=field_value, inline=False)
 
-    embed.set_footer(text="Unități: {units} - Sursa: WeatherAPI")
+    embed.set_footer(text=f"Unități: {units} - Sursa: WeatherAPI")
 
     await interaction.followup.send(embed=embed)
 
+# /air 
+@bot.tree.command(name="air", description="Afișează indicele de calitate a aerului (AQI) pentru un oraș.")
+@app_commands.describe(city="Numele orașului (opțional dacă ai setat un oraș cu /setcity)")
+async def air(interaction: discord.Interaction, city: Optional[str] = None):
+    target_city, _ = resolve_city_and_units(interaction.user.id, city)
+
+    if not target_city:
+        await interaction.response.send_message(
+            "Nu ai specificat niciun oraș și nu ai un oraș implicit setat. "
+            "Folosește `/air city:<oraș>` sau `/setcity`.",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.defer()
+
+    try:
+        data = await bot.weather_client.get_air_quality(target_city)
+    except CityNotFoundError:
+        await interaction.followup.send(f"Nu am găsit orașul **`{target_city}`**.")
+        return
+    except WeatherAPIError as e:
+        await interaction.followup.send(f"A apărut o problemă: {e}")
+        return
+
+    location = data["location"]
+    aqi = data.get("current", {}).get("air_quality")
+
+    if not aqi:
+        await interaction.followup.send(f"Nu există date despre calitatea aerului pentru **{location['name']}**.")
+        return
+
+    embed = discord.Embed(
+        title=f"Calitatea aerului — {location['name']}, {location['country']}",
+        color=discord.Color.green(),
+    )
+    embed.add_field(name="Indice US-EPA (1-6)", value=str(aqi.get("us-epa-index", "N/A")), inline=True)
+    embed.add_field(name="PM2.5", value=f"{aqi.get('pm2_5', 'N/A')} µg/m³", inline=True)
+    embed.add_field(name="PM10", value=f"{aqi.get('pm10', 'N/A')} µg/m³", inline=True)
+    embed.add_field(name="Ozon (O3)", value=f"{aqi.get('o3', 'N/A')} µg/m³", inline=True)
+    embed.add_field(name="NO2", value=f"{aqi.get('no2', 'N/A')} µg/m³", inline=True)
+    embed.add_field(name="CO", value=f"{aqi.get('co', 'N/A')} µg/m³", inline=True)
+    embed.set_footer(text="Sursa: WeatherAPI")
+
+    await interaction.followup.send(embed=embed)
+
+
+# /alerts 
+@bot.tree.command(name="alerts", description="Afișează alertele meteo severe active pentru un oraș.")
+@app_commands.describe(city="Numele orașului (opțional dacă ai setat un oraș cu /setcity)")
+async def alerts(interaction: discord.Interaction, city: Optional[str] = None):
+    target_city, _ = resolve_city_and_units(interaction.user.id, city)
+
+    if not target_city:
+        await interaction.response.send_message(
+            "Nu ai specificat niciun oraș și nu ai un oraș implicit setat. "
+            "Folosește `/alerts city:<oraș>` sau `/setcity`.",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.defer()
+
+    try:
+        data = await bot.weather_client.get_alerts(target_city)
+    except CityNotFoundError:
+        await interaction.followup.send(f"Nu am găsit orașul **`{target_city}`**.")
+        return
+    except WeatherAPIError as e:
+        await interaction.followup.send(f"A apărut o problemă: {e}")
+        return
+
+    location = data["location"]
+    alert_list = data.get("alerts", {}).get("alert", [])
+
+    if not alert_list:
+        embed = discord.Embed(
+            title=f"Alerte meteo — {location['name']}, {location['country']}",
+            description="Nu există alerte meteo severe active în acest moment.",
+            color=discord.Color.green(),
+        )
+        await interaction.followup.send(embed=embed)
+        return
+
+    embed = discord.Embed(
+        title=f"Alerte meteo — {location['name']}, {location['country']}",
+        color=discord.Color.red(),
+    )
+
+    for item in alert_list[:3]:
+        titlu = item.get("event") or item.get("headline") or "Alertă meteo"
+        descriere = item.get("desc") or "Fără descriere."
+
+        embed.add_field(name=titlu[:250], value=descriere[:500], inline=False)
+
+    embed.set_footer(text="Sursa: WeatherAPI")
+    await interaction.followup.send(embed=embed)
+
+
+# /time 
+@bot.tree.command(name="time", description="Afișează ora locală curentă pentru un oraș.")
+@app_commands.describe(city="Numele orașului (opțional dacă ai setat un oraș cu /setcity)")
+async def local_time(interaction: discord.Interaction, city: Optional[str] = None):
+    target_city, _ = resolve_city_and_units(interaction.user.id, city)
+
+    if not target_city:
+        await interaction.response.send_message(
+            "Nu ai specificat niciun oraș și nu ai un oraș implicit setat. "
+            "Folosește `/time city:<oraș>` sau `/setcity`.",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.defer()
+
+    try:
+        data = await bot.weather_client.get_local_time(target_city)
+    except CityNotFoundError:
+        await interaction.followup.send(f"Nu am găsit orașul **`{target_city}`**.")
+        return
+    except WeatherAPIError as e:
+        await interaction.followup.send(f"A apărut o problemă: {e}")
+        return
+
+    location = data["location"]
+
+    embed = discord.Embed(
+        title=f"Ora locală — {location['name']}, {location['country']}",
+        color=discord.Color.blue(),
+    )
+    embed.add_field(name="Data și ora", value=location.get("localtime", "N/A"), inline=True)
+    embed.add_field(name="Fus orar", value=location.get("tz_id", "N/A"), inline=True)
+    embed.set_footer(text="Sursa: WeatherAPI")
+
+    await interaction.followup.send(embed=embed)
 
 if __name__ == "__main__":
     if not DISCORD_TOKEN or not WEATHER_API_KEY:

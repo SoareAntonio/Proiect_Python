@@ -72,4 +72,15 @@ class WeatherClient:
             "forecast.json",
             {"q": city, "days": days, "aqi": "no", "alerts": "no"},
         )
-    
+
+    async def get_air_quality(self, city: str) -> dict:
+        return await self._request("current.json", {"q": city, "aqi": "yes"})
+
+    async def get_alerts(self, city: str) -> dict:
+        return await self._request(
+            "forecast.json",
+            {"q": city, "days": 1, "aqi": "no", "alerts": "yes"},
+        )
+
+    async def get_local_time(self, city: str) -> dict:
+        return await self._request("timezone.json", {"q": city})
