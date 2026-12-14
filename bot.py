@@ -1,9 +1,10 @@
+import datetime
 import os
 from typing import Optional
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 from database import Database
@@ -54,6 +55,8 @@ def resolve_city_and_units(user_id: int, city: Optional[str]) -> tuple[Optional[
 @bot.event
 async def on_ready():
     print(f"Bot conectat cu succes ca: {bot.user} (ID: {bot.user.id})")
+    if not daily_weather_task.is_running():
+        daily_weather_task.start()
 
 # comanda: /setcity 
 @bot.tree.command(name="setcity", description="Setează orașul tău implicit pentru comenzile meteo.")
@@ -130,6 +133,8 @@ async def weather(interaction: discord.Interaction, city: Optional[str] = None):
         return
 
     location = data["location"]
+    bot.db.log_query(interaction.user.id, "/weather", f"{location['name']}, {location['country']}")
+
     current = data["current"]
     condition = current["condition"]
 
@@ -198,6 +203,8 @@ async def forecast(interaction: discord.Interaction, city: Optional[str] = None)
         return
 
     location = data["location"]
+    bot.db.log_query(interaction.user.id, "/forecast", f"{location['name']}, {location['country']}")
+
     forecast_days = data["forecast"]["forecastday"]
 
     embed = discord.Embed(
@@ -255,6 +262,8 @@ async def air(interaction: discord.Interaction, city: Optional[str] = None):
         return
 
     location = data["location"]
+    bot.db.log_query(interaction.user.id, "/air", f"{location['name']}, {location['country']}")
+
     aqi = data.get("current", {}).get("air_quality")
 
     if not aqi:
@@ -302,6 +311,8 @@ async def alerts(interaction: discord.Interaction, city: Optional[str] = None):
         return
 
     location = data["location"]
+    bot.db.log_query(interaction.user.id, "/alerts", f"{location['name']}, {location['country']}")
+
     alert_list = data.get("alerts", {}).get("alert", [])
 
     if not alert_list:
@@ -354,6 +365,7 @@ async def local_time(interaction: discord.Interaction, city: Optional[str] = Non
         return
 
     location = data["location"]
+    bot.db.log_query(interaction.user.id, "/time", f"{location['name']}, {location['country']}")
 
     embed = discord.Embed(
         title=f"Ora locală — {location['name']}, {location['country']}",
@@ -364,6 +376,111 @@ async def local_time(interaction: discord.Interaction, city: Optional[str] = Non
     embed.set_footer(text="Sursa: WeatherAPI")
 
     await interaction.followup.send(embed=embed)
+
+# /history 
+@bot.tree.command(name="history", description="Afișează istoricul ultimelor tale căutări meteo.")
+async def history(interaction: discord.Interaction):
+    entries = bot.db.get_user_history(interaction.user.id, limit=10)
+
+    if not entries:
+        await interaction.response.send_message(
+            "Nu ai încă nicio căutare salvată în istoric.",
+            ephemeral=True,
+        )
+        return
+
+    lines = [
+        f"**{i}.** `{item['command']}` — **{item['city']}** ({item['queried_at']})"
+        for i, item in enumerate(entries, start=1)
+    ]
+
+    embed = discord.Embed(
+        title="Istoricul căutărilor tale (ultimele 10)",
+        description="\n".join(lines),
+        color=discord.Color.blue(),
+    )
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+# /subscribe 
+@bot.tree.command(name="subscribe", description="Abonează-te la notificări meteo zilnice pentru orașul tău implicit.")
+async def subscribe(interaction: discord.Interaction):
+    settings = bot.db.get_user_settings(interaction.user.id)
+
+    if not settings["default_city"]:
+        await interaction.response.send_message(
+            "Trebuie să setezi mai întâi un oraș implicit cu `/setcity` înainte să te abonezi.",
+            ephemeral=True,
+        )
+        return
+
+    bot.db.add_subscription(interaction.user.id, interaction.channel_id)
+    await interaction.response.send_message(
+        f"Te-ai abonat la notificările zilnice la ora 08:00 pentru **`{settings['default_city']}`** pe acest canal.",
+        ephemeral=True,
+    )
+
+# /unsubscribe 
+@bot.tree.command(name="unsubscribe", description="Oprește notificările meteo zilnice.")
+async def unsubscribe(interaction: discord.Interaction):
+    removed = bot.db.remove_subscription(interaction.user.id)
+
+    if removed:
+        await interaction.response.send_message(
+            "Te-ai dezabonat de la notificările meteo zilnice.",
+            ephemeral=True,
+        )
+    else:
+        await interaction.response.send_message(
+            "Nu erai abonat la notificările zilnice.",
+            ephemeral=True,
+        )
+
+
+LOCAL_TZ = datetime.datetime.now().astimezone().tzinfo
+
+@tasks.loop(time=datetime.time(hour=8, minute=0, tzinfo=LOCAL_TZ))
+async def daily_weather_task():
+    subscribers = bot.db.get_all_subscribers()
+
+    for sub in subscribers:
+        channel = bot.get_channel(sub["channel_id"])
+        if channel is None:
+            try:
+                channel = await bot.fetch_channel(sub["channel_id"])
+            except discord.DiscordException:
+                continue
+
+        try:
+            data = await bot.weather_client.get_current_weather(sub["default_city"])
+        except WeatherAPIError:
+            continue
+
+        location = data["location"]
+        current = data["current"]
+        condition = current["condition"]
+
+        if sub["units"] == "imperial":
+            temp_str = f"{current['temp_f']} °F"
+            wind_str = f"{current['wind_mph']} mph"
+        else:
+            temp_str = f"{current['temp_c']} °C"
+            wind_str = f"{current['wind_kph']} km/h"
+
+        embed = discord.Embed(
+            title=f"Vremea zilnică — {location['name']}, {location['country']}",
+            description=f"**{condition['text']}**",
+            color=discord.Color.gold(),
+        )
+        embed.add_field(name="Temperatură", value=temp_str, inline=True)
+        embed.add_field(name="Umiditate", value=f"{current['humidity']}%", inline=True)
+        embed.add_field(name="Vânt", value=wind_str, inline=True)
+        embed.set_footer(text="Folosește /unsubscribe pentru a opri notificările • WeatherAPI")
+
+        try:
+            await channel.send(content=f"<@{sub['user_id']}>", embed=embed)
+        except discord.DiscordException:
+            continue
 
 if __name__ == "__main__":
     if not DISCORD_TOKEN or not WEATHER_API_KEY:
